@@ -1,0 +1,26 @@
+{
+  "family": "cloud-test-utils",
+  "networkMode": "awsvpc",
+  "requiresCompatibilities": ["FARGATE"],
+  "cpu": "256",
+  "memory": "512",
+  "runtimePlatform": { "cpuArchitecture": "X86_64", "operatingSystemFamily": "LINUX" },
+  "executionRoleArn": "__TASK_EXECUTION_ROLE_ARN__",
+  "taskRoleArn": "__TASK_ROLE_ARN__",
+  "containerDefinitions": [
+    {
+      "name": "cloud-test-utils",
+      "image": "__IMAGE_URI__",
+      "essential": true,
+      "command": [],
+      "logConfiguration": {
+        "logDriver": "awslogs",
+        "options": {
+          "awslogs-region": "${AWS_REGION}",
+          "awslogs-group": "/ecs/cloud-test-utils",
+          "awslogs-stream-prefix": "ecs"
+        }
+      }
+    }
+  ]
+}

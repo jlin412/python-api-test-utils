@@ -1,0 +1,75 @@
+name: Run tests on ECS Fargate
+on:
+  workflow_dispatch:
+    inputs:
+      image_tag:
+        description: "Image tag (defaults to git SHA)"
+        required: false
+        default: ""
+jobs:
+  build-push-run:
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    env:
+      AWS_REGION: ${{ secrets.AWS_REGION }}
+      ECR_REPOSITORY: ${{ secrets.ECR_REPOSITORY }}
+      ECS_CLUSTER: ${{ secrets.ECS_CLUSTER }}
+      ECS_SUBNETS: ${{ secrets.ECS_SUBNETS }}
+      ECS_SECURITY_GROUP: ${{ secrets.ECS_SECURITY_GROUP }}
+      TASK_EXECUTION_ROLE_ARN: ${{ secrets.TASK_EXECUTION_ROLE_ARN }}
+      TASK_ROLE_ARN: ${{ secrets.TASK_ROLE_ARN }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Choose image tag
+        id: tag
+        run: |
+          if [ -n "${{ github.event.inputs.image_tag }}" ]; then
+            echo "tag=${{ github.event.inputs.image_tag }}" >> $GITHUB_OUTPUT
+          else
+            echo "tag=${GITHUB_SHA::12}" >> $GITHUB_OUTPUT
+          fi
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-region: ${{ env.AWS_REGION }}
+          role-to-assume: ${{ secrets.AWS_GITHUB_OIDC_ROLE_ARN }}
+      - name: Login to Amazon ECR
+        id: ecr-login
+        uses: aws-actions/amazon-ecr-login@v2
+      - name: Build & push Docker image
+        env:
+          IMAGE_URI: ${{ steps.ecr-login.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ steps.tag.outputs.tag }}
+        run: |
+          docker build -t "$IMAGE_URI" .
+          docker push "$IMAGE_URI"
+          echo "IMAGE_URI=$IMAGE_URI" >> $GITHUB_ENV
+      - name: Render task definition
+        run: |
+          sed "s|__IMAGE_URI__|${IMAGE_URI}|g;                s|__TASK_EXECUTION_ROLE_ARN__|${TASK_EXECUTION_ROLE_ARN}|g;                s|__TASK_ROLE_ARN__|${TASK_ROLE_ARN}|g" infra/task-def.json > /tmp/task-def.rendered.json
+      - name: Register task definition
+        id: register-td
+        run: |
+          arn=$(aws ecs register-task-definition             --cli-input-json file:///tmp/task-def.rendered.json             --query 'taskDefinition.taskDefinitionArn' --output text)
+          echo "td_arn=$arn" >> $GITHUB_OUTPUT
+      - name: Run task
+        id: run-task
+        env:
+          TD_ARN: ${{ steps.register-td.outputs.td_arn }}
+        run: |
+          SUBNETS_JSON=$(python - <<'PY'
+import os, json
+subs = [s.strip() for s in os.environ["ECS_SUBNETS"].split(",") if s.strip()]
+print(json.dumps(subs))
+PY
+)
+          arn=$(aws ecs run-task             --cluster "$ECS_CLUSTER"             --launch-type FARGATE             --task-definition "$TD_ARN"             --network-configuration "awsvpcConfiguration={subnets=${SUBNETS_JSON},securityGroups=[${ECS_SECURITY_GROUP}],assignPublicIp=ENABLED}"             --query 'tasks[0].taskArn' --output text)
+          echo "task_arn=$arn" >> $GITHUB_OUTPUT
+          aws ecs wait tasks-stopped --cluster "$ECS_CLUSTER" --tasks "$arn"
+          code=$(aws ecs describe-tasks --cluster "$ECS_CLUSTER" --tasks "$arn" --query "tasks[0].containers[0].exitCode" --output text)
+          if [ "$code" != "0" ]; then exit 1; fi
